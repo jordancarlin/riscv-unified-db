@@ -27,7 +27,7 @@ mise run test:slow -- <paths> # slow Python tests
 mise run lint                 # all pre-commit hooks on all files
 mise run check                # lint, data/encoding/CSR/IDL checks, generated-file drift
 mise run check:idl -c rv64    # type-check IDL for one configuration
-mise run gen                  # regenerate committed generated files
+mise run gen                  # regenerate committed generated files and goldens
 uv run riscv-udb --help       # the riscv-udb command
 ```
 
