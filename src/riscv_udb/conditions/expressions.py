@@ -5,8 +5,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from types import MappingProxyType
 from typing import Any, TypeAlias
@@ -738,6 +738,29 @@ def partial_evaluate(condition: ConditionLike, context: EvaluationContext) -> Co
             partial_evaluate(parsed.consequent, context),
         )
     return parsed
+
+
+def replace_idl_leaves(
+    condition: Condition, translate: Callable[[UnresolvedIdlCondition], Condition]
+) -> Condition:
+    """Replace each IDL leaf with ``translate(leaf)``. Keep the structure, reasons, and sources."""
+
+    if isinstance(condition, UnresolvedIdlCondition):
+        return replace(translate(condition), reason=condition.reason, source=condition.source)
+    if isinstance(condition, (AllOf, AnyOf, ExactlyOne, NoneOf)):
+        return replace(
+            condition,
+            children=tuple(replace_idl_leaves(child, translate) for child in condition.children),
+        )
+    if isinstance(condition, Not):
+        return replace(condition, child=replace_idl_leaves(condition.child, translate))
+    if isinstance(condition, Implies):
+        return replace(
+            condition,
+            antecedent=replace_idl_leaves(condition.antecedent, translate),
+            consequent=replace_idl_leaves(condition.consequent, translate),
+        )
+    return condition
 
 
 def _children(condition: Condition) -> tuple[Condition, ...]:

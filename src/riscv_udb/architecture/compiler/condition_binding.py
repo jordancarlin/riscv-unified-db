@@ -10,25 +10,48 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 from weakref import WeakKeyDictionary
 
-from riscv_udb.conditions.expressions import Condition, UnresolvedIdlCondition, parse_condition
+from riscv_udb.conditions.expressions import (
+    Condition,
+    UnresolvedIdlCondition,
+    parse_condition,
+    replace_idl_leaves,
+)
+from riscv_udb.disk_cache import load, store
 from riscv_udb.errors import DataError
-from riscv_udb.idl.conditions import resolve_idl_conditions
-from riscv_udb.idl.source import IdlSource
-from riscv_udb.idl.symbols import SymbolTable
-from riscv_udb.idl.yaml_source import idl_field_source
 from riscv_udb.source import SourceMap
 
 if TYPE_CHECKING:
     from riscv_udb.architecture.configuration import Configuration
     from riscv_udb.database.database import Database, Record
+    from riscv_udb.idl.source import IdlSource
+    from riscv_udb.idl.symbols import SymbolTable
 
 
 @dataclass(slots=True)
 class _DatabaseConditions:
-    """The condition symbol table of one database, and the IDL texts translated with it."""
+    """The condition symbol table of one database, and the IDL texts translated with it.
 
-    symtab: SymbolTable
+    The translations are kept in the disk cache. The symbol table is built only when a text
+    is not in the cache.
+    """
+
+    database: Database
+    key: str | None
     compiled: dict[str, Condition] = field(default_factory=dict)
+    stored: int = 0
+    table: SymbolTable | None = None
+
+    def symtab(self) -> SymbolTable:
+        if self.table is None:
+            from riscv_udb.architecture.compiler.environment import condition_symbol_table
+
+            self.table = condition_symbol_table(self.database)
+        return self.table
+
+    def save(self) -> None:
+        if self.key is not None and len(self.compiled) != self.stored:
+            store(self.key, self.compiled)
+            self.stored = len(self.compiled)
 
 
 # The condition symbol table depends only on the database, so all configurations share it.
@@ -38,10 +61,10 @@ _DATABASE_CONDITIONS: WeakKeyDictionary[Database, _DatabaseConditions] = WeakKey
 def _database_conditions(database: Database) -> _DatabaseConditions:
     shared = _DATABASE_CONDITIONS.get(database)
     if shared is None:
-        from riscv_udb.architecture.compiler.environment import condition_symbol_table
-
+        key = database.cache_key("conditions")
+        compiled = (load(key) if key is not None else None) or {}
         shared = _DATABASE_CONDITIONS[database] = _DatabaseConditions(
-            condition_symbol_table(database)
+            database, key, compiled, len(compiled)
         )
     return shared
 
@@ -80,8 +103,21 @@ class IdlConditionBinding:
             else:
                 document_text = self.database.source_text(span.source, layer=span.layer)
             label = span.source if span.layer == "source" else f"{span.layer}:{span.source}"
+            from riscv_udb.idl.yaml_source import idl_field_source
+
             return idl_field_source(document_text, span, leaf.text, label=label)
 
-        return resolve_idl_conditions(
-            condition, shared.symtab, source_for=source_for, compiled=shared.compiled
-        )
+        def translate(leaf: UnresolvedIdlCondition) -> Condition:
+            result = shared.compiled.get(leaf.text)
+            if result is None:
+                from riscv_udb.idl.conditions import compile_idl_condition
+
+                result = compile_idl_condition(leaf.text, shared.symtab(), source=source_for(leaf))
+                shared.compiled[leaf.text] = result
+            return result
+
+        return replace_idl_leaves(condition, translate)
+
+    def save(self) -> None:
+        """Store the IDL texts translated so far in the disk cache."""
+        _database_conditions(self.database).save()

@@ -62,6 +62,7 @@ regenerate them. Run `mise run check:generated` to check that they are current.
 | `riscv-udb dev profile-configs` | The profile configurations in `cfgs/profile/` |
 | `riscv-udb dev schema-docs` | The [Schema Reference](/docs/schemas) pages |
 | `riscv-udb dev schema-bundle` | The versioned, resolved JSON Schemas (for schema releases) |
+| `riscv-udb dev warm-cache` | The disk cache entries that the wheel holds (for wheel releases) |
 
 ## More information
 

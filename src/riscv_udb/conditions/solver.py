@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from itertools import product
@@ -65,7 +65,10 @@ class SolverStatus(str, Enum):
 
 @dataclass(frozen=True, slots=True)
 class SolverContext:
-    """Architecture-specific domains and concrete choices for one solver."""
+    """Architecture-specific domains and concrete choices for one solver.
+
+    A mutable mapping is copied. A read-only mapping is kept as given, so it must not change.
+    """
 
     extension_versions: Mapping[str, ExtensionVersionSet | Sequence[Version | str]] = field(
         default_factory=dict
@@ -100,7 +103,10 @@ class SolverContext:
             "fixed_parameters",
             "fixed_free_terms",
         ):
-            object.__setattr__(self, name, MappingProxyType(dict(getattr(self, name))))
+            value = getattr(self, name)
+            # A copy would build every value of a lazy mapping.
+            if isinstance(value, MutableMapping) or not isinstance(value, Mapping):
+                object.__setattr__(self, name, MappingProxyType(dict(value)))
 
 
 @dataclass(frozen=True, slots=True)

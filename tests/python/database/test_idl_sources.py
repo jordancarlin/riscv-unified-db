@@ -178,6 +178,8 @@ def test_cross_root_source_capture_survives_deleted_trees_without_reopening(
         raise AssertionError("Captured source loading must not reopen source paths")
 
     with monkeypatch.context() as guarded:
+        # The disk cache reads the package code and its own files.
+        guarded.setenv("RISCV_UDB_CACHE_DIR", "")
         guarded.setattr(Path, "open", forbidden_open)
         ast = global_ast(resolved)
         table = condition_symbol_table(resolved)

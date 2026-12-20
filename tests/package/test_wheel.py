@@ -22,8 +22,18 @@ def test_installed_wheel(tmp_path: Path) -> None:
     uv = shutil.which("uv")
     assert uv is not None
     dist = tmp_path / "dist"
+    wheel_cache = tmp_path / "wheel-cache"
+    subprocess.run(
+        [uv, "run", "riscv-udb", "dev", "warm-cache", "-o", str(wheel_cache)],
+        cwd=ROOT,
+        check=True,
+    )
     # uv builds the sdist first, then builds the wheel from that sdist.
-    subprocess.run([uv, "build", "--out-dir", str(dist), str(ROOT)], check=True)
+    subprocess.run(
+        [uv, "build", "--out-dir", str(dist), str(ROOT)],
+        env={**os.environ, "RISCV_UDB_WHEEL_CACHE": str(wheel_cache)},
+        check=True,
+    )
     wheel = next(dist.glob("*.whl"))
     work = tmp_path / "smoke"
     work.mkdir()
@@ -36,6 +46,9 @@ def test_installed_wheel(tmp_path: Path) -> None:
         if not name.startswith(("PYTHON", "VIRTUAL_ENV", "UV_PROJECT"))
     }
     environment["PATH"] = ""
+    # The wheel holds the cache entries for its data, so the load writes none.
+    user_cache = tmp_path / "user-cache"
+    environment["RISCV_UDB_CACHE_DIR"] = str(user_cache)
     subprocess.run(
         [
             uv,
@@ -58,3 +71,4 @@ def test_installed_wheel(tmp_path: Path) -> None:
         env=environment,
         check=True,
     )
+    assert not list(user_cache.glob("*.pickle"))

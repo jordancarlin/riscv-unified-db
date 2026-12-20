@@ -81,16 +81,22 @@ given order with JSON Merge Patch: maps merge, arrays and scalars replace, and n
 key. Inheritance then expands `$inherits`, merges parents in order and then child overrides,
 and applies `$remove`. The files do not change.
 
-To load faster, give `workers=N` to `Database.bundled()` or `Database.from_path()`. The YAML
-files are then parsed in `N` processes. Each worker process imports your main module, so put
-the script code under `if __name__ == "__main__":`:
+Without overlays, `Database.bundled()` parses each group of related files when it is first
+used, and keeps the result in a disk cache. The wheel holds the cache for its own data, so the
+first load is fast. Other results go in `$XDG_CACHE_HOME/riscv-udb` (default
+`~/.cache/riscv-udb`). Set `RISCV_UDB_CACHE_DIR` to use a different directory, or to an empty
+value to disable the cache.
+
+For other loads, give `workers=N` to `Database.bundled(overlays=...)` or
+`Database.from_path()`. The YAML files are then parsed in `N` processes. Each worker process
+imports your main module, so put the script code under `if __name__ == "__main__":`:
 
 ```python
 from riscv_udb import Database
 
 
 def main() -> None:
-    db = Database.bundled(workers=8)
+    db = Database.from_path("my-isa", workers=8)
     ...
 
 

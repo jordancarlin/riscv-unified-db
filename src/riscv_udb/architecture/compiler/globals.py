@@ -8,6 +8,7 @@ from __future__ import annotations
 from functools import cache
 from typing import TYPE_CHECKING
 
+from riscv_udb.disk_cache import cache_key, cached
 from riscv_udb.errors import DataError
 from riscv_udb.idl.ast import (
     BitfieldDefinition,
@@ -63,6 +64,17 @@ def _parsed_global_ast(database: Database, entrypoint: str) -> Isa | None:
     """Parse once per database; callers receive clones and never see this tree."""
     if not database.idl_sources:
         return None
+    texts = sorted(
+        (f"{layer}:{source}:{captured.label}", captured.text)
+        for (layer, source), captured in database.idl_source_layers.items()
+    )
+    return cached(
+        cache_key("idl", [("entrypoint", entrypoint), *texts]),
+        lambda: _parse_global_ast(database, entrypoint),
+    )
+
+
+def _parse_global_ast(database: Database, entrypoint: str) -> Isa:
     loaded: set[tuple[str, str]] = set()
     active: list[tuple[str, str]] = []
     definitions: list[Node] = []

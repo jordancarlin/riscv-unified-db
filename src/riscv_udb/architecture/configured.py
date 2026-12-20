@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
@@ -44,9 +44,11 @@ from riscv_udb.database.database import (
     Extension,
     Instruction,
     InterruptCode,
+    Parameter,
     Record,
 )
 from riscv_udb.database.schema import SchemaStore
+from riscv_udb.disk_cache import load, store
 from riscv_udb.errors import DataError, ObjectNotFoundError
 from riscv_udb.idl.errors import IdlError
 from riscv_udb.source import SourceMap
@@ -162,6 +164,7 @@ class ConfiguredArchitecture:
         shared = _DATABASE_PARTS.get(self.database)
         if shared is None:
             shared = _DATABASE_PARTS[self.database] = self._database_parts()
+            self._condition_binding.save()
         catalog = shared.catalog
         domains = shared.domains
         diagnostics = list(shared.diagnostics)
@@ -224,9 +227,7 @@ class ConfiguredArchitecture:
             if label.startswith("configuration ")
             or condition.evaluate(fixed_values) is not TruthValue.TRUE
         ]
-        domains = {
-            name: domain for name, domain in self.parameter_domains.items() if name not in params
-        }
+        domains = _UnlistedDomains(self.parameter_domains, params)
 
         def factory() -> ConditionSolver:
             return _new_solver(self._catalog, domains, reduced, fixed_parameters=params)
@@ -654,31 +655,42 @@ class ConfiguredArchitecture:
         return csr_address_overlaps(self, records)
 
     def _database_parts(self) -> _DatabaseParts:
-        diagnostics: list[ArchitectureDiagnostic] = []
         catalog = {extension.name: extension.version_set for extension in self.database.extensions}
-        domains = self._load_parameter_domains(diagnostics)
-        invariants: list[tuple[Condition, str]] = []
-        self._add_architecture_invariants(invariants, diagnostics)
-        parameters = {parameter.name: parameter for parameter in self.database.parameters}
-        for condition, label in invariants:
-            for code, message in _condition_errors(condition, catalog, parameters, domains):
-                diagnostics.append(ArchitectureDiagnostic(code, f"{label}: {message}"))
-        return _DatabaseParts(
-            MappingProxyType(catalog),
-            MappingProxyType(domains),
-            tuple(invariants),
-            tuple(diagnostics),
-            _domains_are_not_empty(invariants, domains),
-        )
-
-    def _load_parameter_domains(
-        self, diagnostics: list[ArchitectureDiagnostic]
-    ) -> dict[str, ParameterDomain]:
-        store = (
+        schemas = (
             SchemaStore(self.database.schemas_root)
             if self.database.schemas_root is not None
             else None
         )
+        # The invariants, the diagnostics, the names of the valid domains, and the empty-domain
+        # check are cached. Then each domain is built when it is first used.
+        key = self.database.cache_key("architecture-invariants")
+        cached = load(key) if key is not None else None
+        if cached is not None:
+            invariants, diagnostics, names, usable = cached
+            domains: Mapping[str, ParameterDomain] = _LazyDomains(
+                {parameter.name: parameter for parameter in self.database.objects("parameter")},
+                names,
+                schemas,
+            )
+        else:
+            found: list[ArchitectureDiagnostic] = []
+            built = self._load_parameter_domains(found, schemas)
+            listed: list[tuple[Condition, str]] = []
+            self._add_architecture_invariants(listed, found)
+            parameters = {parameter.name: parameter for parameter in self.database.parameters}
+            for condition, label in listed:
+                for code, message in _condition_errors(condition, catalog, parameters, built):
+                    found.append(ArchitectureDiagnostic(code, f"{label}: {message}"))
+            invariants, diagnostics, names = tuple(listed), tuple(found), tuple(built)
+            usable = _domains_are_not_empty(invariants, built)
+            if key is not None:
+                store(key, (invariants, diagnostics, names, usable))
+            domains = MappingProxyType(built)
+        return _DatabaseParts(MappingProxyType(catalog), domains, invariants, diagnostics, usable)
+
+    def _load_parameter_domains(
+        self, diagnostics: list[ArchitectureDiagnostic], store: SchemaStore | None
+    ) -> dict[str, ParameterDomain]:
         domains: dict[str, ParameterDomain] = {}
         for parameter in self.database.objects("parameter"):
             schema = parameter.data.get("schema")
@@ -1085,6 +1097,66 @@ class _DatabaseParts:
 
 
 _DATABASE_PARTS: WeakKeyDictionary[Database, _DatabaseParts] = WeakKeyDictionary()
+
+
+class _LazyDomains(Mapping[str, ParameterDomain]):
+    """Parameter domains that are built when first used. *names* have valid schemas."""
+
+    def __init__(
+        self,
+        parameters: Mapping[str, Parameter],
+        names: Iterable[str],
+        schemas: SchemaStore | None,
+    ) -> None:
+        self._parameters = parameters
+        self._names = tuple(names)
+        self._valid = frozenset(self._names)
+        self._schemas = schemas
+        self._built: dict[str, ParameterDomain] = {}
+
+    def __getitem__(self, name: str) -> ParameterDomain:
+        domain = self._built.get(name)
+        if domain is None:
+            if name not in self._valid:
+                raise KeyError(name)
+            parameter = self._parameters[name]
+            domain = self._built[name] = ParameterDomain.from_schema(
+                parameter.data["schema"],
+                schema_store=self._schemas,
+                source=f"{parameter.path}#/schema",
+            )
+        return domain
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._names)
+
+    def __len__(self) -> int:
+        return len(self._names)
+
+    def __contains__(self, name: object) -> bool:
+        return name in self._valid
+
+
+class _UnlistedDomains(Mapping[str, ParameterDomain]):
+    """The domains of the parameters that a configuration does not list."""
+
+    def __init__(self, domains: Mapping[str, ParameterDomain], listed: Mapping[str, Any]) -> None:
+        self._domains = domains
+        self._listed = listed
+
+    def __getitem__(self, name: str) -> ParameterDomain:
+        if name in self._listed:
+            raise KeyError(name)
+        return self._domains[name]
+
+    def __iter__(self) -> Iterator[str]:
+        return (name for name in self._domains if name not in self._listed)
+
+    def __len__(self) -> int:
+        return sum(1 for _ in self)
+
+    def __contains__(self, name: object) -> bool:
+        return name not in self._listed and name in self._domains
 
 
 def _new_solver(

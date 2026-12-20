@@ -9,6 +9,7 @@ Editable installs get no copy; they read the checkout directly.
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from hatchling.builders.hooks.plugin.interface import BuildHookInterface
@@ -46,3 +47,7 @@ class CustomBuildHook(BuildHookInterface):
         force_include = build_data.setdefault("force_include", {})
         for path in DATA_PATHS:
             force_include[path] = prefix + path
+        # Cache entries from `riscv-udb dev warm-cache -o DIR`, for a faster first load.
+        cache = os.environ.get("RISCV_UDB_WHEEL_CACHE")
+        if cache and self.target_name == "wheel":
+            force_include[cache] = "riscv_udb/_cache"

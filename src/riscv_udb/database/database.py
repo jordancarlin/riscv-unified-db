@@ -26,6 +26,7 @@ from riscv_udb.copies import plain_copy, read_only_copy
 from riscv_udb.database.references import Reference, ResolvedNode, classify_reference
 from riscv_udb.database.resolver import YamlResolver
 from riscv_udb.database.schema import SchemaError, SchemaStore
+from riscv_udb.disk_cache import cache_key, cached
 from riscv_udb.errors import (
     DataError,
     ObjectNotFoundError,
@@ -760,6 +761,8 @@ class _LazyDocuments(Mapping[str, Mapping[Any, Any]]):
     def __init__(self, texts: dict[str, str], *, workers: int = 1) -> None:
         self._texts = texts
         self._workers = workers
+        # One digest of all texts keys every cache entry of these documents.
+        self.digest = cache_key("documents", texts.items())
         self._members: dict[str, list[str]] = {}
         for path in texts:
             self._members.setdefault(_group(path), []).append(path)
@@ -785,6 +788,10 @@ class _LazyDocuments(Mapping[str, Mapping[Any, Any]]):
     def __contains__(self, path: object) -> bool:
         return path in self._texts
 
+    @property
+    def texts(self) -> Mapping[str, str]:
+        return self._texts
+
     def source_map(self, path: str) -> SourceMap:
         sources = self._sources.get(path)
         if sources is None:
@@ -798,18 +805,45 @@ class _LazyDocuments(Mapping[str, Mapping[Any, Any]]):
         with self._lock:
             if path in self._documents:
                 return
-            texts = [(item, self._texts[item]) for item in self._members[_group(path)]]
-            documents, sources = _parse_documents(texts, "source", self._workers)
-            result = YamlResolver(documents, sources=sources).resolve_with_sources()
-            copied = {item: read_only_copy(document) for item, document in result.documents.items()}
+            group = _group(path)
+            texts = [(item, self._texts[item]) for item in self._members[group]]
+            copied, resolved_sources = cached(
+                cache_key("group", [("", self.digest), ("", group)]),
+                lambda: _resolve_group(texts, self._workers),
+            )
             # Keep the identities only if the whole group is valid, so that a retry fails the same way.
             identities = dict(self._identities)
             for item in sorted(copied):
-                _check_identity(identities, item, copied[item], result.sources[item])
+                _check_identity(identities, item, copied[item], resolved_sources[item])
             self._identities = identities
             # Readers do not take the lock. They check _documents, so update it last.
-            self._sources.update(result.sources)
+            self._sources.update(resolved_sources)
             self._documents.update(copied)
+
+
+def _resolve_group(
+    texts: list[tuple[str, str]], workers: int
+) -> tuple[dict[str, Mapping[Any, Any]], Mapping[str, SourceMap]]:
+    documents, sources = _parse_documents(texts, "source", workers)
+    result = YamlResolver(documents, sources=sources).resolve_with_sources()
+    copied = {item: read_only_copy(document) for item, document in result.documents.items()}
+    return copied, dict(result.sources)
+
+
+def _schema_texts(root: Any) -> list[tuple[str, str]]:
+    texts: list[tuple[str, str]] = []
+
+    def visit(directory: Any, prefix: str) -> None:
+        for entry in sorted(directory.iterdir(), key=lambda entry: entry.name):
+            name = f"{prefix}{entry.name}"
+            if entry.is_dir():
+                visit(entry, f"{name}/")
+            elif entry.name.endswith(".json"):
+                texts.append((f"schema:{name}", entry.read_text(encoding="utf-8")))
+
+    if root is not None:
+        visit(root, "")
+    return texts
 
 
 class _LazySources(Mapping[str, SourceMap]):
@@ -953,6 +987,27 @@ class Database(_Records):
     def idl_source_layers(self) -> Mapping[tuple[str, str], SourceText]:
         """All captured IDL versions keyed by their original layer and relative path."""
         return self._idl_source_provider.layers
+
+    def cache_key(self, kind: str) -> str | None:
+        """Return a disk cache key for a value of *kind* that depends only on this database.
+
+        Return None if the database has no cache key.
+        """
+        return None if self._cache_digest is None else cache_key(kind, [("", self._cache_digest)])
+
+    @cached_property
+    def _cache_digest(self) -> str | None:
+        if not isinstance(self._resolved_documents, _LazyDocuments):
+            return None
+        texts = [("", self._resolved_documents.digest)]
+        texts.extend(
+            sorted(
+                (f"idl:{layer}:{source}:{captured.label}", captured.text)
+                for (layer, source), captured in self.idl_source_layers.items()
+            )
+        )
+        texts.extend(_schema_texts(self.schemas_root))
+        return cache_key("database", texts)
 
     def resolve_idl_include(self, owner: SourceText, filename: str) -> SourceText:
         """Resolve a relative include to an explicitly captured original source."""

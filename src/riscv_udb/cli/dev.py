@@ -149,3 +149,41 @@ def schema_bundle(context: typer.Context, output: OutputDir, check: Check = Fals
         return report_paths(paths, check)
 
     run_action(context, action)
+
+
+@dev_app.command(
+    "warm-cache",
+    help="Write the disk cache entries of the bundled data, for a wheel to hold.",
+    epilog="The release build sets RISCV_UDB_WHEEL_CACHE to the output directory.",
+)
+def warm_cache(context: typer.Context, output: OutputDir) -> None:
+    def action(progress):
+        reject_database_options(context.ensure_object(CliState), "dev warm-cache")
+        return run_warm_cache(output)
+
+    run_action(context, action)
+
+
+def run_warm_cache(output: Path) -> int:
+    import os
+
+    from riscv_udb.architecture.compiler.globals import global_ast
+    from riscv_udb.database.database import Database
+
+    output.mkdir(parents=True, exist_ok=True)
+    for path in output.glob("*.pickle"):
+        path.unlink()
+    previous = os.environ.get("RISCV_UDB_CACHE_DIR")
+    os.environ["RISCV_UDB_CACHE_DIR"] = str(output)
+    try:
+        database = Database.bundled()
+        for path in database.documents:
+            database.documents[path]
+        database.unconfigured.check()
+        global_ast(database)
+    finally:
+        if previous is None:
+            del os.environ["RISCV_UDB_CACHE_DIR"]
+        else:
+            os.environ["RISCV_UDB_CACHE_DIR"] = previous
+    return 0
